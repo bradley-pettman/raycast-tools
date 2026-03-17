@@ -1,0 +1,46 @@
+{
+  "name": "my-pull-requests",
+  "title": "My Pull Requests",
+  "description": "View your open GitHub pull requests with CI status",
+  "icon": "command-icon.png",
+  "author": "bradley",
+  "categories": [
+    "Developer Tools"
+  ],
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "index",
+      "title": "My Pull Requests",
+      "subtitle": "GitHub",
+      "description": "List your open pull requests with CI check status",
+      "mode": "view",
+      "keywords": [
+        "pulls",
+        "pull requests",
+        "prs",
+        "github"
+      ]
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.81.0",
+    "@raycast/utils": "^1.16.0"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^1.0.11",
+    "@types/node": "20.8.10",
+    "@types/react": "^18.2.0",
+    "eslint": "^8.57.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.4.5"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "prepublishOnly": "echo \"Error: no publish\" && exit 1",
+    "publish": "npx @raycast/api@latest publish"
+  }
+}
