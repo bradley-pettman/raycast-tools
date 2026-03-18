@@ -16,6 +16,8 @@ import { ghGraphQL, ghRest, ghRestPost, ghRestPostJson, handleGhError } from "./
 
 // ── Types ────────────────────────────────────────────────────────────
 
+type FilterMode = "mine" | "review" | "all";
+
 interface StatusCheckRollup {
   state: "SUCCESS" | "FAILURE" | "PENDING" | "ERROR";
 }
@@ -40,6 +42,7 @@ interface PullRequest {
   title: string;
   url: string;
   headRefName: string;
+  author: { login: string };
   repository: {
     nameWithOwner: string;
   };
@@ -144,54 +147,80 @@ function timeAgo(dateStr: string): string {
 
 // ── Data Fetching ────────────────────────────────────────────────────
 
-const GH_QUERY = `
-  query {
-    search(query: "is:pr is:open author:@me sort:updated-desc", type: ISSUE, first: 30) {
-      nodes {
-        ... on PullRequest {
-          number
-          title
-          url
-          headRefName
-          repository { nameWithOwner }
-          isDraft
-          createdAt
-          updatedAt
-          additions
-          deletions
-          reviewDecision
-          reviewRequests(first: 10) {
-            nodes {
-              requestedReviewer {
-                ... on User { login }
-                ... on Team { slug }
-              }
-            }
-          }
-          latestReviews(first: 10) {
-            nodes {
-              author { login }
-              state
-            }
-          }
-          commits(last: 1) {
-            nodes {
-              commit {
-                statusCheckRollup {
-                  state
-                }
-              }
-            }
-          }
+const PR_FIELDS = `
+  number
+  title
+  url
+  headRefName
+  author { login }
+  repository { nameWithOwner }
+  isDraft
+  createdAt
+  updatedAt
+  additions
+  deletions
+  reviewDecision
+  reviewRequests(first: 10) {
+    nodes {
+      requestedReviewer {
+        ... on User { login }
+        ... on Team { slug }
+      }
+    }
+  }
+  latestReviews(first: 10) {
+    nodes {
+      author { login }
+      state
+    }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup {
+          state
         }
       }
     }
   }
 `;
 
-async function fetchPullRequests(): Promise<PullRequest[]> {
+const MY_PRS_QUERY = `
+  query {
+    search(query: "is:pr is:open author:@me sort:updated-desc", type: ISSUE, first: 30) {
+      nodes {
+        ... on PullRequest {
+          ${PR_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
+const REVIEW_REQUESTS_QUERY = `
+  query {
+    search(query: "is:pr is:open review-requested:@me sort:updated-desc", type: ISSUE, first: 30) {
+      nodes {
+        ... on PullRequest {
+          ${PR_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
+async function fetchMyPRs(): Promise<PullRequest[]> {
   try {
-    const response = await ghGraphQL<GraphQLResponse>(GH_QUERY);
+    const response = await ghGraphQL<GraphQLResponse>(MY_PRS_QUERY);
+    return response.data.search.nodes.filter((n) => n.number);
+  } catch (error: unknown) {
+    handleGhError(error);
+  }
+}
+
+async function fetchReviewRequests(): Promise<PullRequest[]> {
+  try {
+    const response = await ghGraphQL<GraphQLResponse>(REVIEW_REQUESTS_QUERY);
     return response.data.search.nodes.filter((n) => n.number);
   } catch (error: unknown) {
     handleGhError(error);
@@ -387,43 +416,122 @@ async function handleReRequestReview(pr: PullRequest) {
 // ── Component ────────────────────────────────────────────────────────
 
 export default function Command() {
-  const { data: pullRequests, isLoading, revalidate, error } = useCachedPromise(fetchPullRequests, [], {
-    keepPreviousData: true,
-  });
+  const [filter, setFilter] = React.useState<FilterMode>("mine");
+  const [showDetail, setShowDetail] = React.useState(false);
+
+  const { data: myPRs, isLoading: loadingMine, revalidate: revalidateMine, error: errorMine } = useCachedPromise(
+    fetchMyPRs,
+    [],
+    { keepPreviousData: true }
+  );
+  const { data: reviewPRs, isLoading: loadingReview, revalidate: revalidateReview, error: errorReview } =
+    useCachedPromise(fetchReviewRequests, [], { keepPreviousData: true });
+
+  const isLoading = loadingMine || loadingReview;
+  const revalidate = () => {
+    revalidateMine();
+    revalidateReview();
+  };
+  const error = errorMine || errorReview;
 
   if (error) {
     showToast({ style: Toast.Style.Failure, title: "Error", message: error.message });
   }
 
-  // Group PRs by repo
-  const grouped = new Map<string, PullRequest[]>();
-  for (const pr of pullRequests ?? []) {
-    const repo = pr.repository.nameWithOwner;
-    if (!grouped.has(repo)) grouped.set(repo, []);
-    grouped.get(repo)!.push(pr);
+  // Deduplicate: exclude from review list any PRs I authored (overlap edge case)
+  const myUrls = new Set((myPRs ?? []).map((pr) => pr.url));
+  const dedupedReviewPRs = (reviewPRs ?? []).filter((pr) => !myUrls.has(pr.url));
+
+  // Collect active items based on filter
+  const activePRs: { pr: PullRequest; isReviewRequest: boolean }[] = [];
+  if (filter === "mine" || filter === "all") {
+    for (const pr of myPRs ?? []) {
+      activePRs.push({ pr, isReviewRequest: false });
+    }
+  }
+  if (filter === "review" || filter === "all") {
+    for (const pr of dedupedReviewPRs) {
+      activePRs.push({ pr, isReviewRequest: true });
+    }
   }
 
-  const sections = Array.from(grouped.entries()).map(([repo, prs]) => {
-    const items = prs.map((pr) => {
+  // Group into sections
+  const grouped = new Map<string, { pr: PullRequest; isReviewRequest: boolean }[]>();
+  for (const item of activePRs) {
+    const repo = item.pr.repository.nameWithOwner;
+    const key = filter === "all" ? `${item.isReviewRequest ? "Review Requests" : "My PRs"} · ${repo}` : repo;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key)!.push(item);
+  }
+
+  // Sort so "My PRs" sections come before "Review Requests" in "all" mode
+  const entries = Array.from(grouped.entries());
+  if (filter === "all") {
+    entries.sort((a, b) => {
+      const aIsReview = a[0].startsWith("Review");
+      const bIsReview = b[0].startsWith("Review");
+      if (aIsReview !== bIsReview) return aIsReview ? 1 : -1;
+      return 0;
+    });
+  }
+
+  const sections = entries.map(([sectionTitle, items]) => {
+    const sectionSubtitle = items[0].isReviewRequest
+      ? `${items.length} to review`
+      : `${items.length} open`;
+
+    const listItems = items.map(({ pr, isReviewRequest }) => {
       const ci = ciStatus(pr);
       const review = reviewIcon(pr);
+      const reviewers = getReviewers(pr);
+
+      const detailMd = [
+        `# ${pr.title}`,
+        ``,
+        `| | |`,
+        `|---|---|`,
+        ...(isReviewRequest ? [`| **Author** | @${pr.author.login} |`] : []),
+        `| **Branch** | \`${pr.headRefName}\` |`,
+        `| **CI** | ${ci.label} |`,
+        `| **Review** | ${review.label} |`,
+        `| **Diff** | +${pr.additions} / -${pr.deletions} |`,
+        ...(reviewers.length > 0 ? [`| **Reviewers** | ${reviewers.join(", ")} |`] : []),
+        `| **Updated** | ${timeAgo(pr.updatedAt)} |`,
+        `| **Created** | ${timeAgo(pr.createdAt)} |`,
+        ...(pr.isDraft ? [`| **Status** | Draft |`] : []),
+      ].join("\n");
+
+      const itemSubtitle = isReviewRequest
+        ? `#${pr.number}  @${pr.author.login}  ·  ${pr.headRefName}`
+        : `#${pr.number}  ${pr.headRefName}`;
 
       return (
         <List.Item
           key={pr.url}
           icon={{ source: ci.icon, tintColor: ci.tint }}
-          title={pr.title}
-          subtitle={`#${pr.number}  ${pr.headRefName}`}
-          accessories={[
-            ...(pr.isDraft ? [{ tag: { value: "Draft", color: Color.SecondaryText } }] : []),
-            { tag: { value: `+${pr.additions} -${pr.deletions}`, color: Color.SecondaryText } },
-            { icon: { source: review.icon, tintColor: review.tint }, tooltip: review.label },
-            { text: timeAgo(pr.updatedAt), tooltip: `Updated ${pr.updatedAt}` },
-          ]}
+          title={pr.title.length > 50 ? pr.title.slice(0, 50) + "…" : pr.title}
+          subtitle={itemSubtitle}
+          accessories={
+            showDetail
+              ? undefined
+              : [
+                  ...(pr.isDraft ? [{ tag: { value: "Draft", color: Color.SecondaryText } }] : []),
+                  { icon: { source: review.icon, tintColor: review.tint }, tooltip: review.label },
+                  { text: timeAgo(pr.updatedAt), tooltip: `Updated ${pr.updatedAt}` },
+                ]
+          }
+          detail={showDetail ? <List.Item.Detail markdown={detailMd} /> : undefined}
           actions={
             <ActionPanel>
               <ActionPanel.Section title="Navigation">
                 <Action.OpenInBrowser url={pr.url} title="Open in GitHub" />
+                {isReviewRequest && (
+                  <Action.OpenInBrowser
+                    url={`${pr.url}/files`}
+                    title="Open Files Changed"
+                    shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+                  />
+                )}
                 <Action
                   title="Go to Workflow"
                   icon={{ source: Icon.Hammer, tintColor: ci.tint }}
@@ -434,6 +542,17 @@ export default function Command() {
                   content={pr.url}
                   title="Copy URL"
                   shortcut={{ modifiers: ["cmd"], key: "c" }}
+                />
+                <Action.CopyToClipboard
+                  content={pr.headRefName}
+                  title="Copy Branch Name"
+                  shortcut={{ modifiers: ["cmd", "shift"], key: "c" }}
+                />
+                <Action
+                  title={showDetail ? "Hide Details" : "Show Details"}
+                  icon={showDetail ? Icon.EyeDisabled : Icon.Eye}
+                  shortcut={{ modifiers: ["cmd"], key: "d" }}
+                  onAction={() => setShowDetail((v) => !v)}
                 />
               </ActionPanel.Section>
 
@@ -480,22 +599,45 @@ export default function Command() {
     });
 
     return (
-      <List.Section key={repo} title={repo} subtitle={`${prs.length} open`}>
-        {items}
+      <List.Section key={sectionTitle} title={sectionTitle} subtitle={sectionSubtitle}>
+        {listItems}
       </List.Section>
     );
   });
 
-  const emptyView = !isLoading && (pullRequests?.length ?? 0) === 0 ? (
-    <List.EmptyView
-      icon={Icon.CheckCircle}
-      title="No open pull requests"
-      description="You don't have any open PRs right now."
-    />
-  ) : null;
+  const totalCount =
+    filter === "mine"
+      ? (myPRs?.length ?? 0)
+      : filter === "review"
+        ? dedupedReviewPRs.length
+        : (myPRs?.length ?? 0) + dedupedReviewPRs.length;
+
+  const emptyView =
+    !isLoading && totalCount === 0 ? (
+      <List.EmptyView
+        icon={filter === "review" ? Icon.Person : Icon.CheckCircle}
+        title={filter === "review" ? "No review requests" : "No open pull requests"}
+        description={
+          filter === "review"
+            ? "No one has requested your review."
+            : "You don't have any open PRs right now."
+        }
+      />
+    ) : null;
 
   return (
-    <List isLoading={isLoading} searchBarPlaceholder="Filter pull requests...">
+    <List
+      isLoading={isLoading}
+      isShowingDetail={showDetail}
+      searchBarPlaceholder="Filter pull requests..."
+      searchBarAccessory={
+        <List.Dropdown tooltip="Filter" storeValue onChange={(val) => setFilter(val as FilterMode)}>
+          <List.Dropdown.Item title="My PRs" value="mine" />
+          <List.Dropdown.Item title="Review Requests" value="review" />
+          <List.Dropdown.Item title="All" value="all" />
+        </List.Dropdown>
+      }
+    >
       {sections}
       {emptyView}
     </List>
